@@ -233,6 +233,15 @@ class RunnerFenceTests(RunnerBase):
         self.assertIn("Keep it inside the project", card.text)
         self.assertFalse(any("escape" in e for e in self.calls()))
 
+    def test_pi_refuses_to_start_unfenced_even_when_set_off(self):
+        pi = Connection(id="pi", label="Pi", kind="local", provider="pi", owner="noor",
+                        command=[sys.executable, FAKE], sandbox="off")
+        with mock.patch.object(sandbox, "backend", return_value="none"):
+            with self.assertRaises(LaunchError) as caught:
+                default_agent_factory(pi, self.root, None, goal_id=self.goal.id, bus=self.bus,
+                                      log_path=os.devnull)
+        self.assertIn("only runs inside the project", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
