@@ -76,6 +76,8 @@ KEEPALIVE_S = 15
 POLL_S = 0.5
 APP_FRESH_S = 30
 IMAGE_INLINE_LIMIT = 1_500_000
+MAX_CONCURRENT_TOOL_CALLS = 32
+TOO_MANY_REQUESTS = -32000
 
 SERVER_INFO = {"name": "playground", "title": "Playground", "version": VERSION}
 INSTRUCTIONS = (
@@ -162,6 +164,7 @@ class PlaygroundServer:
         self._calls: dict[Any, Call] = {}
         self._calls_lock = threading.Lock()
         self._workers: list[threading.Thread] = []
+        self._tool_slots = threading.BoundedSemaphore(MAX_CONCURRENT_TOOL_CALLS)
         self.closing = threading.Event()
         self.tools = {tool.name: tool for tool in TOOLS}
 
@@ -210,13 +213,27 @@ class PlaygroundServer:
             self._notification(method, message.get("params") or {})
             return
         if method == "tools/call":
-            worker = threading.Thread(target=self._respond, args=(message,), daemon=True,
+            if not self._tool_slots.acquire(blocking=False):
+                self.send(_error(message.get("id"), TOO_MANY_REQUESTS,
+                                 "Playground is handling too many tool calls. Try again shortly."))
+                return
+            worker = threading.Thread(target=self._respond_tool_call, args=(message,), daemon=True,
                                       name=f"mcp-call-{message.get('id')}")
             self._workers = [w for w in self._workers if w.is_alive()]
             self._workers.append(worker)
-            worker.start()
+            try:
+                worker.start()
+            except BaseException:
+                self._tool_slots.release()
+                raise
         else:
             self._respond(message)
+
+    def _respond_tool_call(self, message: dict) -> None:
+        try:
+            self._respond(message)
+        finally:
+            self._tool_slots.release()
 
     def _notification(self, method: str, params: dict) -> None:
         if method == "notifications/cancelled":
