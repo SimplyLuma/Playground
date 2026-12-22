@@ -90,6 +90,35 @@ class ServerTestCase(unittest.TestCase):
 
 
 class ProtocolTests(ServerTestCase):
+    def test_tool_call_workers_are_bounded_and_capacity_is_released(self):
+        self.server._tool_slots = threading.BoundedSemaphore(1)
+        started = threading.Event()
+        finish = threading.Event()
+
+        def slow_handle(message):
+            started.set()
+            finish.wait(5)
+            return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+
+        self.server.handle = slow_handle
+        first = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}
+        second = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}
+        self.server._receive(json.dumps(first).encode())
+        self.assertTrue(started.wait(5))
+        self.server._receive(json.dumps(second).encode())
+
+        overloaded = json.loads(self.out.getvalue().decode().splitlines()[0])
+        self.assertEqual(overloaded["id"], 2)
+        self.assertEqual(overloaded["error"]["code"], mcp.TOO_MANY_REQUESTS)
+        self.assertEqual(len(self.server._workers), 1)
+
+        finish.set()
+        self.server._workers[0].join(5)
+        self.assertFalse(self.server._workers[0].is_alive())
+        self.server._receive(json.dumps(second).encode())
+        self.server._workers[-1].join(5)
+        self.assertFalse(self.server._workers[-1].is_alive())
+
     def test_initialize_negotiates(self):
         result = self.request("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "Claude Code"}})["result"]
         self.assertEqual(result["protocolVersion"], "2025-06-18")
