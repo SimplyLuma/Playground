@@ -1065,6 +1065,11 @@ def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _raw_public_bytes(key: Any) -> bytes:
+    """Serialize an X25519 or Ed25519 public key across supported cryptography releases."""
+    return key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
 def recipient_id(x25519_public: bytes, ed25519_public: bytes) -> str:
     return hashlib.sha256(b"playground-vault/1 recipient\n" + x25519_public + ed25519_public).hexdigest()[:24]
 
@@ -1081,8 +1086,8 @@ class VaultIdentity:
         self._ed = ed_private
         self.device = device
         self.protection = protection
-        self.x25519_public = x_private.public_key().public_bytes_raw()
-        self.ed25519_public = ed_private.public_key().public_bytes_raw()
+        self.x25519_public = _raw_public_bytes(x_private.public_key())
+        self.ed25519_public = _raw_public_bytes(ed_private.public_key())
         self.id = recipient_id(self.x25519_public, self.ed25519_public)
 
     def public(self) -> dict:
@@ -1377,7 +1382,7 @@ class Vault:
 
     def _wrap(self, content_key: bytes, recipient: dict, rid: str, name: str, version: int) -> dict:
         eph = X25519PrivateKey.generate()
-        eph_pub = eph.public_key().public_bytes_raw()
+        eph_pub = _raw_public_bytes(eph.public_key())
         peer = _unb64(recipient["x25519"])
         shared = eph.exchange(X25519PublicKey.from_public_bytes(peer))  # raises on a low-order point
         kek = HKDF(algorithm=hashes.SHA256(), length=32, salt=eph_pub + peer,
