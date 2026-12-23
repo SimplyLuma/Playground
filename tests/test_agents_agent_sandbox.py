@@ -171,6 +171,10 @@ class RunnerFenceTests(RunnerBase):
 
     def setUp(self) -> None:
         super().setUp()
+        # bubblewrap hides /tmp, where the test checkout usually lives. Keep the
+        # fake executable inside the test project so the fenced runner can read it.
+        self.fake = str(Path(self.root, "fake_acp_agent.py"))
+        Path(self.fake).write_bytes(Path(FAKE).read_bytes())
         self.state = Path(self.root, ".playground", "local", "fake-state")   # inside: the fake logs there
         self.state.mkdir(parents=True)
         os.environ["FAKE_ACP_STATE"] = str(self.state)
@@ -178,7 +182,7 @@ class RunnerFenceTests(RunnerBase):
 
     def connection(self, setting: str) -> Connection:
         return Connection(id="fake", label="Fake", kind="local", provider="fake", owner="noor",
-                          command=[sys.executable, FAKE], sandbox=setting)
+                          command=[sys.executable, self.fake], sandbox=setting)
 
     def factory(self, connection, root, handlers, **kw):
         kw.pop("registry", None)
@@ -202,7 +206,7 @@ class RunnerFenceTests(RunnerBase):
         self.assertTrue(any(s.get("sandbox") == runner.sandbox_backend for s in self.states))
         # Sign-in runs the agent's own login without the fence.
         argv, _env = runner.sign_in_command("terminal-login")
-        self.assertEqual(argv[:2], [sys.executable, FAKE])
+        self.assertEqual(argv[:2], [sys.executable, self.fake])
 
     @unittest.skipUnless(HAVE_FENCE, "no bubblewrap or Seatbelt on this computer")
     def test_a_full_turn_still_works_fenced_in(self):
