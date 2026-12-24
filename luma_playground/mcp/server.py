@@ -26,7 +26,6 @@ the agent was started on; tools that take goal_id default to it).
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import json
 import logging
 import os
@@ -35,19 +34,23 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO
 
 from .. import VERSION
 from ..core import events
 from ..core.model import (
-    BRIEF_GOOD, BRIEF_NOT_NOW, BRIEF_SUMMARY, ISSUE_PLACES, ISSUE_SEVERITIES, ISSUE_STATES, SERVICE_KINDS, SIZES,
+    BRIEF_GOOD, BRIEF_NOT_NOW, BRIEF_SUMMARY, ISSUE_PLACES, ISSUE_SEVERITIES, ISSUE_STATES, SIZES,
     AnalyticsSnapshot, Answer, Check, Decision, GoalStatus, KnowledgeNote, Option, PendingDecision, PendingRequest,
-    Service, ServiceUsage, Story, ThreadEntry, GENERAL_CHAT_ID, KNOWLEDGE_KINDS, PRIORITIES, TASK_STATUSES,
+    Story, ThreadEntry, GENERAL_CHAT_ID, KNOWLEDGE_KINDS, PRIORITIES, TASK_STATUSES,
     knowledge_kept, now_iso, parse_ts,
 )
 from ..core.areas import CHANNEL_KINDS
 from ..core.paths import PathOutsideProject, is_project, is_valid_id, new_id, relative_to_project, slugify
 from ..core.store import NotFound, ProjectStore, StoreError, read_json
+from .protocol import Call, Tool, ToolError, ToolResult
+from .stack_tools import SERVICE_SCHEMA, stack_add_service, stack_list, stack_remove_service, stack_update_service, usage_record
+from .validation import strings as _strings, text as _text, validate_object
+from .workers import ToolWorkerPool
 
 log = logging.getLogger(__name__)
 
@@ -89,56 +92,6 @@ INSTRUCTIONS = (
 )
 
 
-class ToolError(Exception):
-    """A problem the agent can fix. The message is shown to the agent as the tool result."""
-
-
-@dataclass
-class Call:
-    """One tools/call in flight."""
-    request_id: Any
-    progress_token: Any
-    cancelled: threading.Event
-
-
-@dataclass
-class Tool:
-    name: str
-    title: str
-    description: str
-    schema: dict
-    handler: Callable[["PlaygroundServer", dict, Call], "ToolResult"]
-    read_only: bool = False
-
-    def describe(self) -> dict:
-        return {"name": self.name, "title": self.title, "description": self.description, "inputSchema": self.schema,
-                "annotations": {"title": self.title, "readOnlyHint": self.read_only, "destructiveHint": False,
-                                "idempotentHint": self.read_only, "openWorldHint": False}}
-
-
-@dataclass
-class ToolResult:
-    message: str
-    data: Any = None
-    images: list[tuple[str, str]] | None = None  # (base64, mime type)
-    activity: str = ""                           # a summary for the history; "" means a plain tool line
-    activity_kind: str = "tool"
-    goal: str = ""
-    logged: bool = False                         # the tool already wrote its own history line
-
-    def to_content(self) -> dict:
-        text = self.message
-        if self.data is not None:
-            text += "\n\n" + json.dumps(self.data, ensure_ascii=False, indent=1)
-        content: list[dict] = [{"type": "text", "text": text}]
-        for data, mime in self.images or []:
-            content.append({"type": "image", "data": data, "mimeType": mime})
-        result: dict[str, Any] = {"content": content, "isError": False}
-        if self.data is not None:
-            result["structuredContent"] = self.data if isinstance(self.data, dict) else {"items": self.data}
-        return result
-
-
 # ══ The server ═════════════════════════════════════════════════════════════════
 
 class PlaygroundServer:
@@ -158,13 +111,13 @@ class PlaygroundServer:
         self.decision_wait = DECISION_WAIT_S
         self.keepalive = keepalive
         self.poll = poll
+        self.worker_shutdown_timeout = 5.0
         self.client_name = ""
         self.legacy_version: str | None = None
         self._write_lock = threading.Lock()
         self._calls: dict[Any, Call] = {}
         self._calls_lock = threading.Lock()
-        self._workers: list[threading.Thread] = []
-        self._tool_slots = threading.BoundedSemaphore(MAX_CONCURRENT_TOOL_CALLS)
+        self._worker_pool = ToolWorkerPool(MAX_CONCURRENT_TOOL_CALLS)
         self.closing = threading.Event()
         self.tools = {tool.name: tool for tool in TOOLS}
 
@@ -183,8 +136,7 @@ class PlaygroundServer:
             self.closing.set()
             for call in list(self._calls.values()):
                 call.cancelled.set()
-            for worker in list(self._workers):
-                worker.join(timeout=5)
+            self._worker_pool.join(self.worker_shutdown_timeout)
         return 0
 
     def send(self, message: dict) -> None:
@@ -213,27 +165,13 @@ class PlaygroundServer:
             self._notification(method, message.get("params") or {})
             return
         if method == "tools/call":
-            if not self._tool_slots.acquire(blocking=False):
+            started = self._worker_pool.submit(lambda: self._respond(message),
+                                               name=f"mcp-call-{message.get('id')}")
+            if not started:
                 self.send(_error(message.get("id"), TOO_MANY_REQUESTS,
                                  "Playground is handling too many tool calls. Try again shortly."))
-                return
-            worker = threading.Thread(target=self._respond_tool_call, args=(message,), daemon=True,
-                                      name=f"mcp-call-{message.get('id')}")
-            self._workers = [w for w in self._workers if w.is_alive()]
-            self._workers.append(worker)
-            try:
-                worker.start()
-            except BaseException:
-                self._tool_slots.release()
-                raise
         else:
             self._respond(message)
-
-    def _respond_tool_call(self, message: dict) -> None:
-        try:
-            self._respond(message)
-        finally:
-            self._tool_slots.release()
 
     def _notification(self, method: str, params: dict) -> None:
         if method == "notifications/cancelled":
@@ -317,6 +255,11 @@ class PlaygroundServer:
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             raise ToolError("arguments must be an object.")
+        contract_error = validate_object(tool.schema, arguments)
+        if contract_error:
+            self._record(tool, ok=False, summary=f"{tool.name} didn't work: {contract_error}",
+                         goal=self._goal_hint(arguments))
+            return {"content": [{"type": "text", "text": contract_error}], "isError": True}
         call = Call(request_id, meta.get("progressToken"), threading.Event())
         with self._calls_lock:
             self._calls[request_id] = call
@@ -467,30 +410,7 @@ def _error(request_id: Any, code: int, message: str, data: Any = None) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
 
 
-# ══ Argument helpers ═══════════════════════════════════════════════════════════
-
-def _text(arguments: dict, key: str, required: bool = False, limit: int = 4000) -> str:
-    value = arguments.get(key)
-    if value is None or value == "":
-        if required:
-            raise ToolError(f"{key} is required.")
-        return ""
-    if not isinstance(value, (str, int, float)):
-        raise ToolError(f"{key} must be text.")
-    text = str(value).strip()
-    if len(text) > limit:
-        raise ToolError(f"{key} is too long (keep it under {limit} characters).")
-    return text
-
-
-def _strings(arguments: dict, key: str) -> list[str]:
-    value = arguments.get(key)
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ToolError(f"{key} must be a list of strings.")
-    return [v.strip() for v in value if v.strip()]
-
+# ══ Tool helpers ═══════════════════════════════════════════════════════════════
 
 def _status(value: Any) -> GoalStatus:
     try:
@@ -563,21 +483,6 @@ CHECK_RESULT = {"type": "object", "properties": {
     "status": {"type": "string", "enum": ["pass", "fail", "pending"]},
     "evidence": {"type": "string", "description": "A screenshot or file inside the project that shows it."},
 }, "required": ["text", "status"]}
-
-
-SERVICE_SCHEMA = {
-    "name": {"type": "string", "description": "\"Resend\""},
-    "kind": {"type": "string", "enum": list(SERVICE_KINDS)},
-    "provider": {"type": "string", "description": "Who runs it: \"Cloudflare R2\", \"AWS\"."},
-    "purpose": {"type": "string", "description": "What it does for this project, in plain words: \"Sends booking confirmations and reminders\"."},
-    "used_by": {"type": "array", "items": {"type": "string"}, "description": "The journeys or parts that use it."},
-    "environments": {"type": "object", "additionalProperties": {"type": "string"},
-                     "description": "{\"stage\": \"test mode\", \"live\": \"mail.kiln.example\"}. Descriptions or hostnames, never secrets."},
-    "console_url": {"type": "string"}, "docs_url": {"type": "string"}, "plan": {"type": "string"},
-    "monthly_budget": {"type": "number", "description": "Dollars a month."},
-    "secrets": {"type": "array", "items": {"type": "string"}, "description": "Vault secret NAMES, like \"Email service key\". Never values."},
-    "usage_source": {"type": "string", "description": "How usage is read: an adapter id (resend, cloudflare, aws, postgres, http) or manual."},
-}
 
 
 def _schema(properties: dict | None = None, required: list[str] | None = None) -> dict:
@@ -1304,98 +1209,6 @@ def cost_report(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult
 
 # ── The Project space: stack, bugs, usage and analytics ──
 
-SERVICE_FIELDS = ("name", "kind", "provider", "purpose", "console_url", "docs_url", "plan", "usage_source")
-
-
-def _service_changes(args: dict) -> dict:
-    """The service fields an agent passed, checked."""
-    changes: dict[str, Any] = {}
-    for key in SERVICE_FIELDS:
-        if args.get(key) is not None:
-            changes[key] = _text(args, key, limit=400)
-    if changes.get("kind") and changes["kind"] not in SERVICE_KINDS:
-        raise ToolError(f"kind is one of: {', '.join(SERVICE_KINDS)}.")
-    for key in ("used_by", "secrets"):
-        if args.get(key) is not None:
-            changes[key] = _strings(args, key)
-    if args.get("environments") is not None:
-        environments = args["environments"]
-        if not isinstance(environments, dict) or not all(isinstance(v, str) for v in environments.values()):
-            raise ToolError("environments is an object like {\"stage\": \"...\", \"live\": \"...\"}.")
-        changes["environments"] = {str(k): v.strip() for k, v in environments.items() if v.strip()}
-    if args.get("monthly_budget") is not None:
-        if not isinstance(args["monthly_budget"], (int, float)) or args["monthly_budget"] < 0:
-            raise ToolError("monthly_budget is a number of dollars, like 5.")
-        changes["monthly_budget"] = float(args["monthly_budget"])
-    return changes
-
-
-def _service_view(server: PlaygroundServer, service) -> dict:
-    data = service.to_dict()
-    latest = server.store.read_service_usage(service.id, limit=1)
-    if latest:
-        data["latest_usage"] = latest[0].to_dict()
-    return data
-
-
-def stack_list(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
-    notes = args.get("dependency_notes") or {}
-    if not isinstance(notes, dict):
-        raise ToolError("dependency_notes is an object of {package name: one-line why}.")
-    if args.get("refresh_dependencies") or notes:
-        server.store.refresh_dependencies({str(k): str(v) for k, v in notes.items()})
-    stack = server.store.read_stack()
-    data = {"services": [_service_view(server, s) for s in stack.services],
-            "dependencies": [d.to_dict() for d in stack.dependencies]}
-    return ToolResult(f"{len(stack.services)} services and {len(stack.dependencies)} packages.", data)
-
-
-def stack_add_service(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
-    changes = _service_changes(args)
-    if not changes.get("name") or not changes.get("purpose"):
-        raise ToolError("A service needs a name and a purpose in plain words.")
-    service_id = _text(args, "id") or slugify(changes["name"], 40)
-    if not is_valid_id(service_id):
-        raise ToolError("id may use lowercase letters, numbers and hyphens only.")
-    service = Service(id=service_id, name=changes["name"], added_by=server.who)
-    for key, value in changes.items():
-        setattr(service, key, value)
-    service.provider = service.provider or service.name
-    server.store.add_service(service)
-    return ToolResult(f"Added {service.name} to the stack. Put its keys in the project vault, never in the folder.",
-                      service.to_dict(), activity=f"Added {service.name} to the stack: {service.purpose}",
-                      activity_kind="stack")
-
-
-def stack_update_service(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
-    service_id = _text(args, "service_id", required=True)
-    changes = _service_changes(args)
-    if not changes:
-        raise ToolError("Nothing to change. Pass at least one field.")
-    def change(service) -> None:
-        for key, value in changes.items():
-            setattr(service, key, value)
-
-    try:
-        service = server.store.update_service(service_id, change)
-    except NotFound:
-        raise ToolError(f"There's no service called {service_id}. playground_stack_list shows them.") from None
-    return ToolResult(f"Updated {service.name}.", service.to_dict(),
-                      activity=f"Updated {service.name} in the stack: {', '.join(k.replace('_', ' ') for k in changes)}",
-                      activity_kind="stack")
-
-
-def stack_remove_service(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
-    service_id = _text(args, "service_id", required=True)
-    why = _text(args, "why", required=True)
-    try:
-        service = server.store.remove_service(service_id)
-    except NotFound:
-        raise ToolError(f"There's no service called {service_id}. playground_stack_list shows them.") from None
-    return ToolResult(f"Removed {service.name} from the stack. Its usage history is kept.", service.to_dict(),
-                      activity=f"Removed {service.name} from the stack: {why}", activity_kind="stack")
-
-
 def _issue_text(args: dict, key: str) -> str | None:
     value = args.get(key)
     if value is None:
@@ -1547,26 +1360,6 @@ def issue_list(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
     status = _issue_choice(args, "status", ISSUE_STATES)
     issues = server.store.list_issues(status=status, include_closed=bool(args.get("include_closed")) or status is not None)
     return ToolResult(f"{len(issues)} bug{'s' if len(issues) != 1 else ''}.", [i.to_dict() for i in issues])
-
-
-def usage_record(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
-    service_id = _text(args, "service_id", required=True)
-    if server.store.read_stack().service(service_id) is None:
-        raise ToolError(f"There's no service called {service_id}. Add it with playground_stack_add_service first.")
-    metrics = args.get("metrics")
-    if not isinstance(metrics, dict) or not metrics:
-        raise ToolError("metrics is an object of numbers, like {\"emails_sent\": 412}.")
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in metrics.values()):
-        raise ToolError("Usage numbers only: every metric must be a number.")
-    cost = args.get("cost")
-    if cost is not None and (not isinstance(cost, (int, float)) or isinstance(cost, bool)):
-        raise ToolError("cost is a number, like 0.84.")
-    usage = server.store.append_service_usage(ServiceUsage(
-        service_id=service_id, period=_text(args, "period", required=True, limit=20), metrics=dict(metrics),
-        cost=float(cost) if cost is not None else None, currency=_text(args, "currency") or "USD",
-        source=_text(args, "source") or f"agent:{server.who}"))
-    return ToolResult("Recorded the usage.", usage.to_dict(),
-                      activity=f"Recorded usage for {service_id} ({usage.period})", activity_kind="usage")
 
 
 def analytics_record(server: PlaygroundServer, args: dict, _call: Call) -> ToolResult:
