@@ -30,6 +30,47 @@ def strings(arguments: dict, key: str) -> list[str]:
     return [item.strip() for item in value if item.strip()]
 
 
+def tidy(schema: dict, value: Any) -> Any:
+    """``value`` with the harmless slips agents make put right, so only real mistakes are refused.
+
+    An optional field sent as null (or an empty choice) counts as left out, a number stands for text, 20.0 for 20,
+    "High" for the choice "high", and a bare string for an object whose only required field is text."""
+    kinds = schema.get("type")
+    kinds = kinds if isinstance(kinds, list) else [kinds]
+    if isinstance(value, dict) and "object" in kinds:
+        properties = schema.get("properties", {})
+        required = schema.get("required", [])
+        extra = schema.get("additionalProperties")
+        result = {}
+        for key, item in value.items():
+            child = properties.get(key)
+            if child is None:
+                child = extra if isinstance(extra, dict) else {}
+            elif key not in required and (item is None or (item == "" and "enum" in child)):
+                continue
+            result[key] = tidy(child, item)
+        return result
+    if isinstance(value, list) and "array" in kinds:
+        return [tidy(schema.get("items") or {}, item) for item in value]
+    if isinstance(value, str) and "object" in kinds and "string" not in kinds:
+        required = schema.get("required", [])
+        if len(required) == 1 and schema["properties"][required[0]].get("type") == "string":
+            return {required[0]: value}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if "string" in kinds and not {"number", "integer"} & set(kinds):
+            value = str(value)
+        elif "integer" in kinds and isinstance(value, float) and value.is_integer():
+            return int(value)
+    if isinstance(value, str) and "enum" in schema and value not in schema["enum"]:
+        return next((choice for choice in schema["enum"] if isinstance(choice, str) and _plain(choice) == _plain(value)),
+                    value)
+    return value
+
+
+def _plain(choice: str) -> str:
+    return choice.strip().lower().replace("_", "-").replace(" ", "-")
+
+
 def validate_object(schema: dict, value: Any, path: str = "arguments") -> str | None:
     """Return the first contract error for a tool argument object, or None when it matches its schema."""
     return _validate(schema, value, path)
@@ -93,4 +134,4 @@ def _matches_type(kind: str, value: Any) -> bool:
 
 
 def _type_words(kinds: list[str | None]) -> str:
-    return " or ".join("a " + (kind or "value") for kind in kinds)
+    return " or ".join(("an " if kind in ("object", "array", "integer") else "a ") + (kind or "value") for kind in kinds)

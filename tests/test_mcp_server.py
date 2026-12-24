@@ -160,6 +160,20 @@ class ProtocolTests(ServerTestCase):
         self.assertTrue(response["result"]["isError"])
         self.assertIn("kind is one of", response["result"]["content"][0]["text"])
 
+    def test_harmless_slips_are_put_right_before_the_schema_check(self):
+        goal = self.ok("playground_goal_create", title=2026, stories=["Someone can join"], status=None)
+        self.assertEqual(goal["title"], "2026")
+        self.assertEqual(self.ok("playground_goal_get", goal_id=goal["id"], thread_entries=5.0)["stories"][0]["title"],
+                         "Someone can join")
+        for status in ("Needs you", "needs_you", "", None):
+            self.ok("playground_goal_list", status=status)
+        self.ok("playground_goal_update", goal_id=goal["id"], status="done", stories=None, note=None)
+        self.ok("playground_task_create", title="Order wheels", priority="High", labels=None)
+        self.assertIn("priority is one of", self.error_text("playground_task_create", title="T", priority="soon"))
+        self.assertIn("must be an array", self.error_text("playground_task_create", title="T", labels="a"))
+        self.assertIn("status is one of", self.error_text("playground_goal_list", status="nearly"))
+        self.assertIn("isn't an accepted field", self.error_text("playground_goal_list", state="done"))
+
     def test_shutdown_uses_one_total_worker_deadline(self):
         self.server.worker_shutdown_timeout = 0.2
         release = threading.Event()

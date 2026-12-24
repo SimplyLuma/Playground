@@ -49,7 +49,7 @@ from ..core.paths import PathOutsideProject, is_project, is_valid_id, new_id, re
 from ..core.store import NotFound, ProjectStore, StoreError, read_json
 from .protocol import Call, Tool, ToolError, ToolResult
 from .stack_tools import SERVICE_SCHEMA, stack_add_service, stack_list, stack_remove_service, stack_update_service, usage_record
-from .validation import strings as _strings, text as _text, validate_object
+from .validation import strings as _strings, text as _text, tidy, validate_object
 from .workers import ToolWorkerPool
 
 log = logging.getLogger(__name__)
@@ -255,6 +255,9 @@ class PlaygroundServer:
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             raise ToolError("arguments must be an object.")
+        arguments = tidy(tool.schema, arguments)
+        if tool.schema.get("properties", {}).get("status") is STATUS and isinstance(arguments.get("status"), str):
+            arguments["status"] = GoalStatus.parse(arguments["status"], arguments["status"])  # "ready-to-review"
         contract_error = validate_object(tool.schema, arguments)
         if contract_error:
             self._record(tool, ok=False, summary=f"{tool.name} didn't work: {contract_error}",
