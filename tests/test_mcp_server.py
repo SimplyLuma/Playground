@@ -15,6 +15,7 @@ from luma_playground.core import events, project
 from luma_playground.core.model import GoalStatus, Member, Place
 from luma_playground.core.store import ProjectStore
 from luma_playground.mcp import server as mcp
+from luma_playground.mcp.workers import ToolWorkerPool
 
 NOOR = Member(id="noor", name="Noor", role="owner")
 MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
@@ -91,33 +92,111 @@ class ServerTestCase(unittest.TestCase):
 
 class ProtocolTests(ServerTestCase):
     def test_tool_call_workers_are_bounded_and_capacity_is_released(self):
-        self.server._tool_slots = threading.BoundedSemaphore(1)
-        started = threading.Event()
-        finish = threading.Event()
-
-        def slow_handle(message):
-            started.set()
-            finish.wait(5)
-            return {"jsonrpc": "2.0", "id": message["id"], "result": {}}
-
-        self.server.handle = slow_handle
-        first = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}
-        second = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}}
+        self.server._worker_pool = ToolWorkerPool(1)
+        goal_id = self.ok("playground_goal_create", title="Waiting goal")["id"]
+        first = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "playground_decision_ask", "arguments": {"goal_id": goal_id, "question": "Which option?",
+                "options": [{"id": "one", "label": "One"}, {"id": "two", "label": "Two"}]}}}
+        second = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "playground_project_info", "arguments": {}}}
         self.server._receive(json.dumps(first).encode())
-        self.assertTrue(started.wait(5))
+        deadline = time.monotonic() + 5
+        while not self.store.list_pending("decision") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.store.list_pending("decision")), 1)
         self.server._receive(json.dumps(second).encode())
 
-        overloaded = json.loads(self.out.getvalue().decode().splitlines()[0])
+        messages = [json.loads(line) for line in self.out.getvalue().decode().splitlines()]
+        overloaded = next(message for message in messages if message.get("id") == 2)
         self.assertEqual(overloaded["id"], 2)
         self.assertEqual(overloaded["error"]["code"], mcp.TOO_MANY_REQUESTS)
-        self.assertEqual(len(self.server._workers), 1)
+        self.assertEqual(len(self.server._worker_pool.workers), 1)
 
-        finish.set()
-        self.server._workers[0].join(5)
-        self.assertFalse(self.server._workers[0].is_alive())
+        self.server._receive(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}')
+        self.server._worker_pool.workers[0].join(5)
+        self.assertFalse(self.server._worker_pool.workers[0].is_alive())
         self.server._receive(json.dumps(second).encode())
-        self.server._workers[-1].join(5)
-        self.assertFalse(self.server._workers[-1].is_alive())
+        self.server._worker_pool.workers[-1].join(5)
+        self.assertFalse(self.server._worker_pool.workers[-1].is_alive())
+        self.assertTrue(json.loads(self.out.getvalue().decode().splitlines()[-1])["result"]["content"])
+
+        tool = self.server.tools["playground_project_info"]
+        with mock.patch.object(tool, "handler", side_effect=mcp.ToolError("expected tool error")):
+            self.server._receive(json.dumps({**second, "id": 3}).encode())
+            self.server._worker_pool.workers[-1].join(5)
+            self.assertTrue(json.loads(self.out.getvalue().decode().splitlines()[-1])["result"]["isError"])
+        with mock.patch.object(mcp.log, "exception") as logged, \
+                mock.patch.object(tool, "handler", side_effect=RuntimeError("unexpected handler failure")):
+            self.server._receive(json.dumps({**second, "id": 4}).encode())
+            self.server._worker_pool.workers[-1].join(5)
+            self.assertEqual(json.loads(self.out.getvalue().decode().splitlines()[-1])["error"]["code"], mcp.INTERNAL_ERROR)
+            logged.assert_called_once()
+        self.server._receive(json.dumps({**second, "id": 5}).encode())
+        self.server._worker_pool.workers[-1].join(5)
+        self.assertEqual(json.loads(self.out.getvalue().decode().splitlines()[-1])["id"], 5)
+
+    def test_tool_schema_is_enforced_on_the_normal_call_path(self):
+        for tool in mcp.TOOLS:
+            required = tool.schema.get("required", [])
+            if required:
+                contract_error = mcp.validate_object(tool.schema, {})
+                self.assertIn(required[0], contract_error, tool.name)
+            self.assertEqual(tool.describe()["inputSchema"], tool.schema, tool.name)
+
+        missing = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "playground_stack_add_service", "arguments": {"unexpected": "ignored?"}}}
+        self.server._receive(json.dumps(missing).encode())
+        self.server._worker_pool.workers[-1].join(5)
+        response = json.loads(self.out.getvalue().decode().splitlines()[-1])
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("name is required", response["result"]["content"][0]["text"])
+
+        bad_enum = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "playground_stack_add_service", "arguments": {
+                        "name": "Mail", "purpose": "Send mail", "kind": "rocket"}}}
+        self.server._receive(json.dumps(bad_enum).encode())
+        self.server._worker_pool.workers[-1].join(5)
+        response = json.loads(self.out.getvalue().decode().splitlines()[-1])
+        self.assertTrue(response["result"]["isError"])
+        self.assertIn("kind is one of", response["result"]["content"][0]["text"])
+
+    def test_harmless_slips_are_put_right_before_the_schema_check(self):
+        goal = self.ok("playground_goal_create", title=2026, stories=["Someone can join"], status=None)
+        self.assertEqual(goal["title"], "2026")
+        self.assertEqual(self.ok("playground_goal_get", goal_id=goal["id"], thread_entries=5.0)["stories"][0]["title"],
+                         "Someone can join")
+        for status in ("Needs you", "needs_you", "", None):
+            self.ok("playground_goal_list", status=status)
+        self.ok("playground_goal_update", goal_id=goal["id"], status="done", stories=None, note=None)
+        self.ok("playground_task_create", title="Order wheels", priority="High", labels=None)
+        self.assertIn("priority is one of", self.error_text("playground_task_create", title="T", priority="soon"))
+        self.assertIn("must be an array", self.error_text("playground_task_create", title="T", labels="a"))
+        self.assertIn("status is one of", self.error_text("playground_goal_list", status="nearly"))
+        self.assertIn("isn't an accepted field", self.error_text("playground_goal_list", state="done"))
+
+    def test_shutdown_uses_one_total_worker_deadline(self):
+        self.server.worker_shutdown_timeout = 0.2
+        release = threading.Event()
+        tool = self.server.tools["playground_project_info"]
+
+        def blocked_handler(*_args):
+            release.wait(1)
+            return mcp.ToolResult("done")
+
+        with mock.patch.object(tool, "handler", side_effect=blocked_handler):
+            for request_id in (1, 2, 3):
+                self.server._receive(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                                                 "params": {"name": tool.name, "arguments": {}}}).encode())
+            deadline = time.monotonic() + 2
+            while len(self.server._worker_pool.workers) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            started = time.monotonic()
+            self.server.serve()
+            elapsed = time.monotonic() - started
+            release.set()
+            for worker in self.server._worker_pool.workers:
+                worker.join(2)
+        self.assertLess(elapsed, 0.5)
 
     def test_initialize_negotiates(self):
         result = self.request("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "Claude Code"}})["result"]
@@ -373,8 +452,9 @@ class SpaceToolTests(ServerTestCase):
 
         (self.root / "package.json").write_text('{"dependencies": {"resend": "^4.0.1"}}')
         self.ok("playground_usage_record", service_id="resend", period="2026-10-08", metrics={"emails_sent": 14}, cost=0)
-        listed = self.ok("playground_stack_list", refresh_dependencies=True,
-                         dependency_notes={"resend": "Sends the emails"})
+        with mock.patch.object(self.store, "read_service_usage", side_effect=AssertionError("per-service scan")):
+            listed = self.ok("playground_stack_list", refresh_dependencies=True,
+                             dependency_notes={"resend": "Sends the emails"})
         self.assertEqual(listed["services"][0]["latest_usage"]["metrics"], {"emails_sent": 14})
         self.assertEqual(listed["dependencies"], [{"name": "resend", "version": "^4.0.1", "why": "Sends the emails",
                                                   "source": "package.json"}])
@@ -406,8 +486,8 @@ class SpaceToolTests(ServerTestCase):
         self.assertIn("Add it", self.error_text("playground_usage_record", service_id="resend", period="2026-10",
                                                 metrics={"emails_sent": 1}))
         self.ok("playground_stack_add_service", **self.SERVICE)
-        self.assertIn("numbers only", self.error_text("playground_usage_record", service_id="resend", period="2026-10",
-                                                      metrics={"emails_sent": "many"}).lower())
+        self.assertIn("must be a number", self.error_text("playground_usage_record", service_id="resend", period="2026-10",
+                                                           metrics={"emails_sent": "many"}).lower())
         usage = self.ok("playground_usage_record", service_id="resend", period="2026-10", metrics={"emails_sent": 412},
                         cost=0)
         self.assertEqual(usage["source"], "agent:ari")
@@ -415,7 +495,7 @@ class SpaceToolTests(ServerTestCase):
                            top_pages=[{"path": "/", "views": 300}], errors=0)
         self.assertEqual(snapshot["visitors"], 120)
         self.assertIn("top_pages", self.error_text("playground_analytics_record", period="2026-W41", top_pages=["/"]))
-        self.assertIn("whole number", self.error_text("playground_analytics_record", period="x", visitors=-1))
+        self.assertIn("at least 0", self.error_text("playground_analytics_record", period="x", visitors=-1))
         self.assertEqual(len(self.store.read_analytics()), 1)
 
 
@@ -456,7 +536,7 @@ class DecisionToolTests(ServerTestCase):
         self.assertEqual(card.data["answered"]["label"], "An email")
 
     def test_validation(self):
-        self.assertIn("two to four", self.error_text("playground_decision_ask", question="Q", options=self.options[:1]))
+        self.assertIn("at least 2", self.error_text("playground_decision_ask", question="Q", options=self.options[:1]))
         self.assertIn("recommended", self.error_text("playground_decision_ask", question="Q", options=self.options,
                                                      recommended="carrier pigeon"))
 
@@ -502,7 +582,7 @@ class DecisionToolTests(ServerTestCase):
         self.server._receive(json.dumps(message).encode())
         self.assertTrue(two_beats.wait(60), "no keepalive progress arrived")
         self.server._receive(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77}}')
-        for worker in self.server._workers:
+        for worker in self.server._worker_pool.workers:
             worker.join(5)
         lines = [json.loads(line) for line in self.out.getvalue().decode().splitlines()]
         progress = [m for m in lines if m.get("method") == "notifications/progress"]

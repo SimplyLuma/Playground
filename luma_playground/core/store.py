@@ -1676,6 +1676,17 @@ class ProjectStore:
             entries = [e for e in entries if e.service_id == service_id]
         return entries[-limit:] if limit else entries
 
+    def latest_service_usage(self, service_ids: set[str]) -> dict[str, ServiceUsage]:
+        """Return the latest snapshot for each requested service with one usage-log scan."""
+        if not service_ids:
+            return {}
+        latest: dict[str, ServiceUsage] = {}
+        for row in read_jsonl(self.paths.service_usage):
+            service_id = row.get("service_id")
+            if service_id in service_ids:
+                latest[service_id] = ServiceUsage.from_dict(row)
+        return latest
+
     def append_analytics(self, snapshot: AnalyticsSnapshot) -> AnalyticsSnapshot:
         if not snapshot.period:
             raise ValueError("An analytics snapshot needs a period.")

@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from luma_playground.core import events, store, watch
 from luma_playground.core.model import AnalyticsSnapshot, Issue, Service, ServiceUsage, Stack, looks_like_secret
@@ -145,6 +146,15 @@ class UsageAnalyticsTests(SpaceTestCase):
         self.assertEqual([u.metrics for u in self.store.read_service_usage("resend")], [{"emails_sent": 14, "bounced": 0}])
         self.assertEqual(len(self.store.read_service_usage()), 2)
         self.assertEqual(self.store.read_service_usage(limit=1)[0].service_id, "r2")
+        self.store.append_service_usage(ServiceUsage("resend", "2026-10-09", {"emails_sent": 15}, 0.0))
+        read_jsonl = store.read_jsonl
+        with mock.patch("luma_playground.core.store.read_jsonl", wraps=read_jsonl) as read_log:
+            latest = self.store.latest_service_usage({"resend", "r2", "missing"})
+        self.assertEqual(read_log.call_count, 1)
+        self.assertEqual(set(latest), {"resend", "r2"})
+        self.assertEqual(latest["resend"].metrics["emails_sent"], 15)
+        self.assertEqual(latest["r2"].metrics["storage_gb"], 0.27)
+        self.assertEqual(self.store.latest_service_usage(set()), {})
         with self.assertRaises(ValueError):
             self.store.append_service_usage(ServiceUsage("resend", "2026-10-08", {"emails_sent": "lots"}))
         with self.assertRaises(ValueError):
